@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+env/
+*.egg-info/
+
+# Project temp data — don't commit test uploads/outputs
+temp/uploads/*
+temp/outputs/*
+!temp/uploads/.gitkeep
+!temp/outputs/.gitkeep
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+temp/manual_extract/
