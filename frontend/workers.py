@@ -16,6 +16,9 @@ _TIMEOUT_ENHANCE  = 180
 _TIMEOUT_DOWNLOAD = 600
 _TIMEOUT_STATUS   = 12
 
+# FIX: max consecutive poll errors before workers abort instead of spinning forever
+_MAX_POLL_ERRORS  = 10
+
 
 class ConnectionChecker(QThread):
     result = pyqtSignal(bool, str)
@@ -30,8 +33,8 @@ class ConnectionChecker(QThread):
 
 
 class UploadWorker(QThread):
-    progress = pyqtSignal(int, str)   # (percent, message)
-    uploaded = pyqtSignal(str)        # session_id  ← was 'finished'
+    progress = pyqtSignal(int, str)
+    uploaded = pyqtSignal(str)
     error    = pyqtSignal(str)
 
     def __init__(self, file_paths: list[str]):
@@ -64,7 +67,7 @@ class UploadWorker(QThread):
 
 
 class ProcessWorker(QThread):
-    process_started = pyqtSignal(str)   # session_id  ← was 'started'
+    process_started = pyqtSignal(str)
     error           = pyqtSignal(str)
 
     def __init__(self, session_id: str):
@@ -88,9 +91,10 @@ class StatusPoller(QThread):
 
     def __init__(self, session_id: str, interval: float = 2.5):
         super().__init__()
-        self.session_id = session_id
-        self.interval   = interval
-        self._alive     = True
+        self.session_id  = session_id
+        self.interval    = interval
+        self._alive      = True
+        self._poll_errors = 0
 
     def stop(self):
         self._alive = False
@@ -102,6 +106,7 @@ class StatusPoller(QThread):
                                     timeout=_TIMEOUT_STATUS)
                 resp.raise_for_status()
                 data = resp.json()
+                self._poll_errors = 0   # reset on success
                 self.update.emit(data)
 
                 status = data.get("status", "")
@@ -113,16 +118,27 @@ class StatusPoller(QThread):
                     self.done.emit(False)
                     return
             except Exception as exc:
-                self.update.emit({"status": "polling_error",
-                                  "stage": f"Poll error: {exc}",
-                                  "progress": -1})
+                self._poll_errors += 1
+                self.update.emit({
+                    "status":   "polling_error",
+                    "stage":    f"Poll error ({self._poll_errors}/{_MAX_POLL_ERRORS}): {exc}",
+                    "progress": -1,
+                })
+                if self._poll_errors >= _MAX_POLL_ERRORS:
+                    self.update.emit({
+                        "status": "failed",
+                        "stage":  "Lost connection to backend — aborting",
+                        "progress": -1,
+                    })
+                    self.done.emit(False)
+                    return
 
             time.sleep(self.interval)
 
 
 class EnhanceWorker(QThread):
-    progress = pyqtSignal(str)          # status message
-    enhanced = pyqtSignal(str, bytes)   # (operation, jpeg_bytes)  ← was 'finished'
+    progress = pyqtSignal(str)
+    enhanced = pyqtSignal(str, bytes)
     error    = pyqtSignal(str)
 
     def __init__(self, session_id: str, operation: str, colormap: str = "JET"):
@@ -168,8 +184,8 @@ class PreviewFetcher(QThread):
 
 
 class DownloadWorker(QThread):
-    progress = pyqtSignal(int, str)   # (percent, message)
-    saved    = pyqtSignal(str, str)   # (filename, local_path)  ← was 'finished'
+    progress = pyqtSignal(int, str)
+    saved    = pyqtSignal(str, str)
     error    = pyqtSignal(str)
 
     def __init__(self, session_id: str, filename: str, save_path: str):
@@ -235,3 +251,168 @@ class CancelWorker(QThread):
             requests.post(f"{BASE_URL}/cancel/{self.session_id}", timeout=10)
         except Exception:
             pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OBJECT DETECTION WORKER
+# ─────────────────────────────────────────────────────────────────────────────
+
+class ODDetectWorker(QThread):
+    """
+    POST /det/run/{session_id} → poll GET /det/status/{session_id} until done.
+    FIX: poll error counter — aborts after _MAX_POLL_ERRORS consecutive failures
+         instead of spinning forever when the backend dies mid-job.
+    """
+    progress = pyqtSignal(float, str)
+    done     = pyqtSignal(bool, dict)
+    error    = pyqtSignal(str)
+
+    def __init__(
+        self,
+        session_id: str,
+        conf: float     = 0.25,
+        tile_size: int  = 640,
+        interval: float = 2.0,
+    ):
+        super().__init__()
+        self.session_id   = session_id
+        self.conf         = conf
+        self.tile_size    = tile_size
+        self.interval     = interval
+        self._alive       = True
+        self._poll_errors = 0   # FIX: track consecutive poll failures
+
+    def stop(self):
+        self._alive = False
+
+    def run(self):
+        try:
+            resp = requests.post(
+                f"{BASE_URL}/det/run/{self.session_id}",
+                params={"conf": self.conf, "tile_size": self.tile_size},
+                timeout=30,
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            self.error.emit(f"Failed to start detection: {exc}")
+            return
+
+        while self._alive:
+            try:
+                r = requests.get(
+                    f"{BASE_URL}/det/status/{self.session_id}",
+                    timeout=_TIMEOUT_STATUS,
+                )
+                r.raise_for_status()
+                data = r.json()
+                self._poll_errors = 0   # FIX: reset on success
+
+                pct   = float(data.get("progress", 0))
+                stage = data.get("stage", "")
+                self.progress.emit(pct, stage)
+
+                status = data.get("status", "")
+                if status == "completed":
+                    self.done.emit(True, data.get("stats", {}))
+                    return
+                if status in ("failed", "error"):
+                    self.error.emit(data.get("stage", "Detection failed"))
+                    self.done.emit(False, {})
+                    return
+
+            except Exception as exc:
+                # FIX: count errors and abort after threshold
+                self._poll_errors += 1
+                self.progress.emit(
+                    -1,
+                    f"Poll error ({self._poll_errors}/{_MAX_POLL_ERRORS}): {exc}"
+                )
+                if self._poll_errors >= _MAX_POLL_ERRORS:
+                    self.error.emit("Lost connection to backend — detection aborted")
+                    self.done.emit(False, {})
+                    return
+
+            time.sleep(self.interval)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SEGMENTATION WORKER
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SegWorker(QThread):
+    """
+    POST /seg/run/{session_id} → poll GET /seg/status/{session_id} until done.
+    FIX: reads 'area_stats' key (aligned with fixed backend).
+    FIX: poll error counter — aborts after _MAX_POLL_ERRORS consecutive failures.
+    """
+    progress = pyqtSignal(float, str)
+    done     = pyqtSignal(bool, dict)
+    error    = pyqtSignal(str)
+
+    def __init__(
+        self,
+        session_id: str,
+        tile_size: int  = 512,
+        alpha: float    = 0.5,
+        interval: float = 2.0,
+    ):
+        super().__init__()
+        self.session_id   = session_id
+        self.tile_size    = tile_size
+        self.alpha        = alpha
+        self.interval     = interval
+        self._alive       = True
+        self._poll_errors = 0   # FIX: track consecutive poll failures
+
+    def stop(self):
+        self._alive = False
+
+    def run(self):
+        try:
+            resp = requests.post(
+                f"{BASE_URL}/seg/run/{self.session_id}",
+                params={"tile_size": self.tile_size, "alpha": self.alpha},
+                timeout=30,
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            self.error.emit(f"Failed to start segmentation: {exc}")
+            return
+
+        while self._alive:
+            try:
+                r = requests.get(
+                    f"{BASE_URL}/seg/status/{self.session_id}",
+                    timeout=_TIMEOUT_STATUS,
+                )
+                r.raise_for_status()
+                data = r.json()
+                self._poll_errors = 0   # FIX: reset on success
+
+                pct   = float(data.get("progress", 0))
+                stage = data.get("stage", "")
+                self.progress.emit(pct, stage)
+
+                status = data.get("status", "")
+                if status == "completed":
+                    # FIX: key is 'area_stats' (aligned with fixed backend)
+                    self.done.emit(True, data.get("area_stats", {}))
+                    return
+                if status in ("failed", "error"):
+                    self.error.emit(data.get("stage", "Segmentation failed"))
+                    self.done.emit(False, {})
+                    return
+
+            except Exception as exc:
+                # FIX: count errors and abort after threshold
+                self._poll_errors += 1
+                self.progress.emit(
+                    -1,
+                    f"Poll error ({self._poll_errors}/{_MAX_POLL_ERRORS}): {exc}"
+                )
+                if self._poll_errors >= _MAX_POLL_ERRORS:
+                    self.error.emit("Lost connection to backend — segmentation aborted")
+                    self.done.emit(False, {})
+                    return
+
+            time.sleep(self.interval)

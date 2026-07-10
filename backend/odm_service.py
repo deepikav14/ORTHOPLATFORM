@@ -119,18 +119,9 @@ class ODMService:
             _update("Uploading Images to ODM Node …", 5)
 
             options = {
+                "fast-orthophoto": True,
                 "orthophoto-resolution": 5,
-                "dsm":                   True,
-                "dtm":                   True,
-                "pc-quality":            "medium",
-                "feature-quality":       "high",
-                "matcher-neighbors":     8,
-                "auto-boundary":         True,
-                "use-3dmesh":            True,
-                "mesh-size":             200000,
-                "min-num-features":      8000,
-                "texturing-data-term":   "area",
-                "cog-geotiff":           True,
+                "auto-boundary": True,
             }
 
             task = node.create_task(
